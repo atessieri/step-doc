@@ -14,7 +14,7 @@ STEP Adapter: Overview
 .. |ISORT| image:: https://img.shields.io/badge/%20imports-isort-%231674b1
    :target: https://pycqa.github.io/isort/
    :alt: Isort
-.. |PYTHON_VERSION| image:: https://img.shields.io/badge/python-3.13%2B-blue.svg
+.. |PYTHON_VERSION| image:: https://img.shields.io/badge/python-3.14%2B-blue.svg
    :target: https://www.python.org/downloads/
    :alt: Python Version
 .. |UV| image:: https://img.shields.io/badge/package%20manager-uv-DE5FE9.svg
@@ -169,8 +169,8 @@ Interpolation and Validation
   CPM puts every position
   array at the configured sample frequency: interpolation of the CAM gaps, interpolation or
   decimation of the CPM predicted paths
-- **Coherence Checks**: Positions too close in time, or too far from the local time, are
-  discarded; a too long gap restarts the actor history; an implausible speed restarts it against
+- **Coherence Checks**: Positions too close in time are discarded (the position time is never
+  compared with the local clock, so old data can be replayed); a too long gap restarts the actor history; an implausible speed restarts it against
   a single position and discards the new position against a confirmed history
 - **Configurable Sampling**: Output frequencies of 1, 2, 5 or 10 Hz
 - **Bounded Memory Usage**: At most 5-30 positions per actor, with automatic cleanup of the
@@ -199,9 +199,10 @@ The ``ActorDataset`` class is the registry of the CAM senders. It handles:
   - Converting each CAM message into a position and routing it to the ``PointDataset`` of its
     sender, created on the first accepted position
   - Wrapping the returned positions in a ``PositionArrayV1``
-  - A temporal index (``SortedList``) of the actors ordered by their last position time
-  - The periodic removal of the actors whose last position is older than
-    ``inputOldestAllowedTime``
+  - An arrival index (``OrderedDict``) of the actors ordered by the monotonic arrival time of
+    their last accepted position
+  - The periodic removal of the actors without an accepted position for longer than
+    ``inputOldestAllowedTime`` (monotonic clock)
 
 It is not thread-safe: the program uses it from a single asyncio event loop.
 
@@ -211,8 +212,8 @@ Point Dataset Manager
 The ``PointDataset`` class manages the position history of one actor; its gaps are filled through
 ``GapFiller``. It implements:
 
-  - **Coherence Checks**: Minimum and maximum period, speed and local time checks of each new
-    position
+  - **Coherence Checks**: Minimum and maximum period and speed checks of each new position,
+    never against the local clock
   - **Gap Filling**: Delegates the interpolation of a gap to ``GapFiller.fill()``
   - **Memory Management**: A bounded deque of positions
   - **Output Behavior**: Returns interpolated positions followed by the actual received GNSS
@@ -344,7 +345,6 @@ Core Dependencies
   ``step_cloud_schemas.GapFiller``
 - **numpy**: Array operations for the interpolation and motion computation, used through
   ``step_cloud_schemas.GapFiller``
-- **sortedcontainers**: Efficient sorted data structures for temporal data management
 
 Development Dependencies
 ~~~~~~~~~~~~~~~~~~~~~~~~

@@ -40,7 +40,7 @@ Prerequisites
 
 Before using the STEP Adapter, make sure you have:
 
-    #. Python 3.13 or higher installed
+    #. Python 3.14 or higher installed
     #. A Redis server for stream processing
     #. The step_adapter package installed in your environment
 
@@ -68,8 +68,8 @@ include:
 
   * **Actor**: A CAM sender, identified by its station id (``ActorId``); each actor has its own
     history of at most ``maxActorHistoryPointNumber`` positions
-  * **Coherence Checks**: A position too close in time to the previous one, or too far from the
-    local time, is discarded; a gap longer than ``inputMaxPeriod`` restarts the history of the
+  * **Coherence Checks**: A position too close in time to the previous one is discarded (the
+    position time is never compared with the local clock, so old data can be replayed); a gap longer than ``inputMaxPeriod`` restarts the history of the
     actor; an implied speed above 120 m/s restarts it against a single position and discards the
     new position against a confirmed history of at least two positions
   * **Interpolation**: When the gap from the previous position exceeds the output period plus
@@ -81,8 +81,8 @@ include:
     interpolated, a shorter one decimated (at most 101 points); no history is kept. The path
     beyond ``inputMaxCpmSpan`` is discarded, and an object whose kept points span less than the
     minimum output period is not forwarded
-  * **Periodic Cleanup**: Every ``cleanerInterval`` seconds, the actors whose last position is
-    older than ``inputOldestAllowedTime`` are removed
+  * **Periodic Cleanup**: Every ``cleanerInterval`` seconds, the actors without an accepted
+    position for longer than ``inputOldestAllowedTime`` (monotonic clock) are removed
   * **Signal Handling**: Graceful shutdown on ``SIGINT``/``SIGTERM`` (``CTRL_C``/``CTRL_BREAK``
     on Windows), exit code ``3`` (``ABORTED``)
   * **Automatic Reconnection**: A Redis error ends the current connection cycle and a new one
@@ -235,10 +235,8 @@ Key Configuration Parameters
     object), needed to interpolate the altitude when some points lack it (0-100, at least 4
     points)
   * ``inputMaxPeriod``: Maximum period in milliseconds between two positions of an actor (1000-4000)
-  * ``inputLocalTimeMaxDeviation``: Maximum deviation in seconds between the position time and
-    the local time (0-30)
-  * ``inputOldestAllowedTime``: Maximum age in seconds of the last position of an actor before
-    it is removed (0-30)
+  * ``inputOldestAllowedTime``: Maximum time in seconds without an accepted position of an
+    actor, on the local monotonic clock, before it is removed (0-30)
   * ``inputMaxCpmSpan``: Maximum time span in seconds of the path of a CPM perceived object,
     starting from its measured position; the part of the path beyond it is discarded (1-120)
   * ``outputNominalSampleFrequency``: Output frequency in Hz of the CAM and CPM position
