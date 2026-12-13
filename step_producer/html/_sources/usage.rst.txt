@@ -15,7 +15,7 @@ Prerequisites
 
 Before using the STEP Producer, make sure you have:
 
-    #. Python 3.13 or higher installed
+    #. Python 3.14 or higher installed
     #. A Redis server for stream processing
     #. The step_producer package installed in your environment
 
@@ -203,8 +203,10 @@ Key Configuration Parameters
     ``originatingStationId`` of their ActionIds (0-4294967295)
   * timeAfterCollision: Time to keep broadcasting a DENM after the estimated collision,
     added to the time to collision to form its validity duration (seconds, 0-10)
-  * denmLastUpdateMaxDelay: Maximum age of a DENM record's reference time before
-    the record is treated as expired (milliseconds, 1-10000)
+  * denmLastUpdateMaxDelay: Maximum time a DENM record may go without updates,
+    measured on the local monotonic clock from its arrival, before it is treated
+    as expired (milliseconds, 1-10000); the system clock and the message
+    timestamps are not used, so old data can be replayed
   * denmCheckLastUpdateInterval: Period of the cleanup of the expired DENM records
     (seconds, 1-60)
   * reconnectInterval: Time between reconnection attempts (seconds, 1-10)
@@ -267,6 +269,40 @@ This will start the Producer, which will:
 The Producer runs until it receives ``SIGINT``/``SIGTERM`` (``Ctrl+C``/``Ctrl+Break`` on
 Windows), then releases the Redis connections and exits with code 3 (``ABORTED``). An
 error a reconnect cannot fix (e.g. rejected credentials) ends it with code 2 (``ERROR``).
+
+Running the Crash Prediction Demo
+---------------------------------
+
+The ``crash_prediction_demo`` package in ``doc/examples`` simulates STEP Crash
+Prediction: it publishes station collision arrays to the STEP Producer input stream,
+so a running Producer derives DENMs from them and publishes them to the client output
+stream. It is not installed with step_producer: run it from ``doc/examples``, with the
+Redis connection in a ``.env`` file there (see :ref:`step_producer_credentials`) and the
+example configuration ``config_examples/config_redis.json``:
+
+.. tab:: bash
+
+   .. code-block:: bash
+
+       cd doc/examples
+       python -m crash_prediction_demo -c config_examples/config_redis.json -i demo_1
+
+.. tab:: PowerShell
+
+   .. code-block:: powershell
+
+       Set-Location doc/examples
+       python -m crash_prediction_demo -c config_examples/config_redis.json -i demo_1
+
+The demo publishes 40 rounds, one per second, of a station collision array with 5
+passenger cars placed next to the estimated collision point; a new scenario (new
+station ids, collision 10 seconds ahead) starts once the previous estimated collision
+time has passed, otherwise the same scenario is re-published with refreshed
+timestamps. It logs to ``crash_prediction_demo.log`` in the current directory (the
+``log`` section of the configuration is not used) and returns the exit codes of the
+Producer: 0 when every round was published, 1 on a command line error, 2 on an
+unhandled error (e.g. a Redis failure: the demo does not reconnect) and 3 when
+interrupted.
 
 Command-Line Options
 --------------------

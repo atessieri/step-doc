@@ -105,7 +105,7 @@ Main Components:
    #. **DenServiceManager**: Orchestrator for DEN service lifecycle, including message creation, 
       processing, and termination
    #. **DenServiceDataManager**: Data management for DENM records with multi-index storage
-   #. **OrderedListRecord/RecordKey**: Time-ordered record management with unique record keys
+   #. **RecordKey**: Unique key of a DENM record (reference/involved actor pair)
    #. **Redis Integration (step_redis)**: Redis connection pooling and stream processing via 
       StepRedisPool and StepRedisStream base classes
    #. **StepProducerConfig**: Configuration management for the Producer
@@ -148,9 +148,9 @@ done by ``StepProducerApp``.
      to the data manager for record creation and returning list of DENM messages
    * ``process_denm_record_received()``: Handles incoming DENM records, specifically processing 
      termination requests with negation flags
-   * ``periodical_cleanup()``: Removes the records whose reference time is older than
-     ``denm_last_update_max_delay_ms`` and returns a cancellation message for each removed record
-     still within its ``validityDuration``
+   * ``periodical_cleanup()``: Removes the records not updated for more than
+     ``denm_last_update_max_delay_ms``, measured on the monotonic clock from their arrival, and returns
+     a cancellation message for each removed record still within its ``validityDuration``
    * ``_denm_create_cancellation()``: Creates cancellation DENM messages by copying original message data 
      while setting the termination flag
 
@@ -166,8 +166,8 @@ the methods never await, so the two tasks never interleave inside it.
    * ``station_id``: Unique identifier for the originating ITS station
    * ``time_after_collision_sec``: Duration in seconds to continue broadcasting a DENM after the estimated
      collision time (added to the time to collision to form the ``validityDuration``)
-   * ``denm_last_update_max_delay_ms``: Maximum age in milliseconds of a record's reference time before the
-     record is treated as expired by the cleanup
+   * ``denm_last_update_max_delay_ms``: Maximum time in milliseconds a record may go without updates,
+     measured on the monotonic clock from its arrival, before it is treated as expired by the cleanup
 
 DenServiceDataManager
 ^^^^^^^^^^^^^^^^^^^^^
@@ -179,15 +179,14 @@ multiple data structures for optimal performance.
 
 **Internal Architecture:**
 
-The data management layer consists of four primary data structures:
+The data management layer consists of three primary data structures:
 
    #. **DenmRecordInfo**: A frozen dataclass that encapsulates DENM data (``DenmDataV1``) and its record key;
-      the reference time (``ItsTime``) and the monotonic creation timestamp are derived on initialization
-      (from the DENM's management container and ``time.monotonic()``) and cannot be passed to the constructor.
-   #. **OrderedListRecord**: A time-ordered record container with comparison operators for chronological 
-      sorting. Pairs a reference time with a unique record key for efficient sorted list operations.
-   #. **RecordKey**: A frozen dataclass holding unique identifiers for DENM records, containing reference 
-      and involved actor IDs (station ID and object ID pairs).
+      the monotonic arrival time in milliseconds is read on initialization from
+      ``MonotonicTimer.get_time_ms()`` (from ``step_cloud_schemas``) and cannot be passed to the constructor.
+   #. **RecordKey**: A ``NamedTuple`` holding the unique identifier of a DENM record, containing the
+      reference and involved actor IDs (station ID and object ID pairs); being a tuple, its hashing and
+      equality (used by every index lookup) are implemented in C.
    #. **DenServiceDataManager**: The core service class that manages collections using multiple specialized 
       indices for optimal performance across different access patterns.
 
@@ -195,10 +194,9 @@ The data management layer consists of four primary data structures:
 
 The data manager employs a multi-index architecture for optimal performance:
 
-   * ``_denm_sorted_records``: A ``SortedList[OrderedListRecord]`` maintaining chronological ordering 
-     for efficient time-based operations O(log n). Each record contains reference time and record key.
-   * ``_record_key_index``: Hash-based dictionary ``dict[RecordKey, DenmRecordInfo]`` providing O(1) 
-     lookup by unique record keys composed of reference and involved actor identifiers
+   * ``_record_key_index``: ``OrderedDict[RecordKey, DenmRecordInfo]`` providing O(1) lookup by unique
+     record keys composed of reference and involved actor identifiers, kept in arrival order (oldest
+     first): a new or updated record is moved to the end, so the expired records are always at the head
    * ``_action_id_index``: Hash-based dictionary ``dict[ActionId, DenmRecordInfo]`` enabling fast 
      retrieval by action ID (originating station ID and sequence number)
 
@@ -219,8 +217,9 @@ The data manager employs a multi-index architecture for optimal performance:
    #. **Multi-Index Management**: Maintains synchronized indices across all data structures, ensuring 
       consistency during record creation, updates, and deletions while providing optimal access patterns 
       for different query types.
-   #. **Automatic Expiration**: The ``get_denm_records_clean_reference_expired()`` method identifies 
-      expired records based on configurable delay thresholds, supporting automatic cleanup operations.
+   #. **Automatic Expiration**: The ``get_denm_records_clean_reference_expired()`` method removes the
+      records not updated within a configurable delay, measured on the local monotonic clock,
+      supporting automatic cleanup operations.
    #. **Sequence Number Generation**: Generates the sequence numbers of the action IDs; after
       ``ActionId.SEQUENCE_NUMBER_MAX`` the counter wraps around and skips the sequence numbers still held
       by a tracked record, so a live ActionId is never reissued; ``OverflowError`` is raised when every
@@ -239,75 +238,31 @@ maintain message continuity.
 
 **Performance Optimizations:**
 
-   * Utilizes ``__slots__`` for memory efficiency in ``DenServiceDataManager`` and ``OrderedListRecord`` classes
-   * Uses frozen dataclasses for ``DenmRecordInfo`` and ``RecordKey`` for immutability and performance
-   * Implements ``SortedList`` for maintaining chronological order without manual sorting overhead
-   * Caches hash values in ``OrderedListRecord`` for efficient dictionary/set operations
-   * Provides multiple access patterns (chronological, key-based, action ID-based) for different operational requirements
+   * Utilizes ``__slots__`` for memory efficiency in ``DenServiceDataManager``
+   * Uses a frozen dataclass for ``DenmRecordInfo`` and a ``NamedTuple`` for ``RecordKey`` for immutability
+     and performance
+   * Uses an ``OrderedDict`` in arrival order: insert, update (``move_to_end``) and removal are O(1)
+     average, and the cleanup pops the expired records from its head in O(1) each
+   * Provides multiple access patterns (arrival order, key-based, action ID-based) for different operational requirements
    * Includes comprehensive logging with configurable detail levels for operational monitoring and debugging
 
 **Expiration Management:**
 
-``get_denm_records_clean_reference_expired()`` removes the records whose reference time is
-older than ``now - denm_last_update_max_delay_ms`` and returns the DENM of those still within
-their own ``validityDuration`` (by monotonic age), for which a cancellation is published; the
-removed records no longer valid produce no cancellation. The cleanup runs every
-``denmCheckLastUpdateInterval`` seconds.
+``get_denm_records_clean_reference_expired()`` removes the records whose monotonic arrival time
+(of their last update) is at or before ``MonotonicTimer.get_time_ms() - denm_last_update_max_delay_ms``
+and returns the DENM of those still within their own ``validityDuration`` (by monotonic age), for
+which a cancellation is published; the removed records no longer valid produce no cancellation. The
+cleanup runs every ``denmCheckLastUpdateInterval`` seconds.
+
+The expiry never reads the system wall clock nor compares the message timestamps with it: old data
+(for example a replayed scene) is processed as live data, and a record expires only when its updates
+stop arriving.
 
 **Thread Safety:**
 
 No locking is used around the indexes. All the methods are synchronous (they never await), so one
 instance can be shared by several asyncio tasks of the same event loop, as ``StepProducerApp`` does
 through its ``DenServiceManager``; it must not be shared between threads.
-
-OrderedListRecord Module
-^^^^^^^^^^^^^^^^^^^^^^^^^
-
-The ``ordered_list_record`` module provides lightweight, memory-efficient data structures for time-ordered 
-operations in DENM management. This module is designed specifically for high-frequency, time-ordered 
-operations (insert, search, delete) in sorted lists and hash tables.
-
-**Core Components:**
-
-   #. **RecordKey**: A frozen dataclass that holds unique identifiers for DENM records:
-      
-      * ``reference_actor_id``: ActorId containing station_id and object_id of reference vehicle
-      * ``involved_actor_id``: ActorId containing station_id and object_id of involved vehicle
-      
-      Provides immutable record identification with automatic hashing for efficient dictionary operations.
-   
-   #. **OrderedListRecord**: A time-ordered record container implementing rich comparison operators:
-      
-      * Encapsulates reference time (``ItsTime``) and record key (``RecordKey``)
-      * Implements ``__lt__``, ``__le__``, ``__gt__``, ``__ge__`` for chronological ordering
-      * Implements ``__eq__`` and ``__hash__`` based on the (reference time, record key) pair,
-        consistently with the ordering
-      * Uses ``__slots__`` with hash caching for minimal memory footprint
-      * Decorated with ``@total_ordering`` for complete comparison support
-
-**Design Features:**
-
-   * **Memory Efficiency**: Uses ``__slots__`` to minimize memory overhead per record
-   * **Hash Caching**: Caches hash values during initialization for fast dictionary/set operations
-   * **Immutable Keys**: Frozen dataclasses ensure record keys cannot be modified after creation
-   * **Comparison Semantics**: 
-     
-     - Ordering based on reference time (chronological), ties broken by record key
-     - Equality based on reference time and record key
-   
-   * **Type Safety**: Leverages dataclass validation and type hints for robust implementation
-
-**Integration with DenServiceDataManager:**
-
-The ``OrderedListRecord`` instances are stored in the ``_denm_sorted_records`` SortedList, enabling:
-
-   * O(log n) insertion maintaining chronological order
-   * O(log n) deletion when records expire
-   * O(1) equality checks for duplicate detection
-   * Fast iteration over time-ordered records for cleanup operations
-
-This separation of concerns allows the ``DenServiceDataManager`` to focus on business logic while 
-leveraging optimized data structures for time-ordered operations.
 
 StepProducerConfig
 ^^^^^^^^^^^^^^^^^^
@@ -336,7 +291,7 @@ The configuration system follows a well-structured hierarchical model with multi
      Redis stream consumer name (not in config model, ``-i``/``--instance`` runtime parameter)
    * ``stationId``: ITS station identifier (0-4294967295) for message origination
    * ``timeAfterCollision``: Duration in seconds to continue broadcasting a DENM after the estimated collision time (0-10)
-   * ``denmLastUpdateMaxDelay``: Maximum age in milliseconds of a record's reference time before it expires (1-10000)
+   * ``denmLastUpdateMaxDelay``: Maximum time in milliseconds a record may go without updates, measured on the monotonic clock from its arrival, before it expires (1-10000)
    * ``denmCheckLastUpdateInterval``: Period in seconds of the expired DENM cleanup (1-60)
    * ``reconnectInterval``: Time interval in seconds for automatic reconnection attempts (1-10)
 
@@ -882,8 +837,7 @@ and attributes of each class and how they interact with one another.
       }
 
       class DenServiceDataManager {
-         -_denm_sorted_records: SortedList[OrderedListRecord]
-         -_record_key_index: dict[RecordKey, DenmRecordInfo]
+         -_record_key_index: OrderedDict[RecordKey, DenmRecordInfo]
          -_action_id_index: dict[ActionId, DenmRecordInfo]
          -_station_id
          -_sequence_number
@@ -904,26 +858,8 @@ and attributes of each class and how they interact with one another.
       class DenmRecordInfo {
          +denm_data: DenmDataV1
          +record_key: RecordKey
-         +reference_time: ItsTime
-         +monotonic_time_sec: int
+         +monotonic_time_ms: float
          +__post_init__
-      }
-
-      class OrderedListRecord {
-         -_reference_time
-         -_record_key
-         -_hash_cache
-         +__init__
-         +reference_time: ItsTime <<property>>
-         +record_key: RecordKey <<property>>
-         +__eq__
-         +__lt__
-         +__le__
-         +__gt__
-         +__ge__
-         +__hash__
-         +__str__
-         +__repr__
       }
 
       class RecordKey {
@@ -1027,12 +963,10 @@ and attributes of each class and how they interact with one another.
       DenServiceManager --> StepLogger : logs with
       
       DenServiceDataManager --> DenmRecordInfo : manages
-      DenServiceDataManager --> OrderedListRecord : maintains sorted list of
       DenServiceDataManager --> RecordKey : indexes by
       DenServiceDataManager --> StepLogger : logs with
       
       DenmRecordInfo --> DenmDataV1 : contains
-      OrderedListRecord --> RecordKey : references
       RecordKey --> ActorId : contains pair of
       
       StepProducerRedisStream --|> StepRedisStream : extends
@@ -1136,10 +1070,11 @@ The sequence diagram below illustrates the periodic cleanup process that removes
          CleanupTask -> DenManager : periodical_cleanup()
          DenManager -> DenDataManager : get_denm_records_clean_reference_expired()
          note over DenDataManager
-            Iterate through sorted records
-            from oldest. Remove the records whose
-            reference time is older than
-            now - denmLastUpdateMaxDelay.
+            Pop the records from the head of
+            the arrival-ordered index while
+            their monotonic arrival time is at
+            or before now - denmLastUpdateMaxDelay
+            (MonotonicTimer, no wall clock).
             Return those still within
             their validity duration.
          end note
@@ -1169,8 +1104,8 @@ Data Structure Performance Characteristics
 
 The ``DenServiceDataManager`` employs a multi-index architecture optimized for different access patterns:
 
-* **Sorted List (``_denm_sorted_records``)**: Maintains chronological 
-  ordering with :math:`O(log n)` insertion/deletion
+* **Arrival-ordered Index (``_record_key_index``, ``OrderedDict``)**: Keeps the records in arrival
+  order with :math:`O(1)` average insertion, update (``move_to_end``), deletion and head removal
 * **Hash-based Indices (``_record_key_index``, ``_action_id_index``)**: Provide :math:`O(1)` 
   constant time operation for accessing.
 * **Record Key Insertion**: :math:`O(1)` constant time operation for unique key insertion.
@@ -1192,25 +1127,25 @@ DENM records:
 3. **Existing Record Lookup**: :math:`O(k)` - Hash table lookup for each collision record
 4. **New Record Insertion (updating or creation)**: 
    
-   * Sorted list insertion (and removal, when updating): :math:`O(k*log(n))` - Each record requires binary search positioning
-   * Hash index updates: :math:`O(k)` - Constant time insertion per index
+   * Arrival-ordered index insertion or update (``move_to_end``): :math:`O(k)` - Constant time per record
+   * Action ID index updates: :math:`O(k)` - Constant time insertion per record
    
 5. **DENM Message Creation**: :math:`O(k)` - Linear with number of collision records
 6. **Redis Stream Publication**: :math:`O(k)` - Linear network operations
 
-**Overall Complexity**: :math:`O(k*log(k) + k*log(n))`
+**Overall Complexity**: :math:`O(k*log(k))`
 
 **Performance Implications**:
 
-* **Best Case**: All collision records already exist: still :math:`O(k*log(k) + k*log(n))`, since
-  each existing record is removed from and re-inserted into the sorted list
-* **Worst Case**: All collision records are new: :math:`O(k*log(k) + k*log(n))` for full processing
+* **Best Case**: All collision records already exist: :math:`O(k*log(k))`, each existing record is
+  moved to the end of the arrival-ordered index in constant time
+* **Worst Case**: All collision records are new: :math:`O(k*log(k))` for full processing
 * **Space Complexity**: :math:`O(k)` additional per message, plus :math:`O(n)` for maintaining active DENM records
 
 **Scalability Considerations:**
 
-* With k=10 collision records and :math:`n=10000` active DENMs in the system: ~170 operations
-* System performance degrades logarithmically with active record count
+* With k=10 collision records: ~35 operations, regardless of the number of active DENMs
+* The per-message cost does not depend on the active record count
 * Memory usage scales linearly with concurrent collision scenarios
 
 DENM Negation Processing Performance
@@ -1223,15 +1158,14 @@ DENM Negation Processing Performance
 For processing a single DENM negation:
 
 1. **Action ID Lookup**: :math:`O(1)` - Hash table lookup in ``_action_id_index``
-2. **Record Removal from Sorted List**: :math:`O(log(n))` - Binary search and removal
-3. **Hash Index Cleanup**: :math:`O(1)` - Constant time removal from both indices
-4. **Memory Deallocation**: :math:`O(1)` - Single record cleanup
+2. **Index Cleanup**: :math:`O(1)` - Constant time removal from both indices
+3. **Memory Deallocation**: :math:`O(1)` - Single record cleanup
 
-**Overall Complexity**: :math:`O(log(n))`
+**Overall Complexity**: :math:`O(1)` average
 
 **Performance Implications:**
 
-* **Consistent Performance**: Negation processing time grows logarithmically with total records
+* **Consistent Performance**: Negation processing time does not depend on the total records
 * **Efficient Cleanup**: Fast removal enables real-time termination handling
 * **Memory Recovery**: Immediate memory release prevents accumulation
 
@@ -1242,17 +1176,17 @@ Periodic Cleanup Performance
 
 **Algorithm Complexity Analysis:**
 
-#. **Expired Range Lookup**: :math:`O(log(n))` - ``irange`` search of the threshold, paid even when
-   nothing expired
-#. **Batch Record Removal**: :math:`O(e*log(n))` where e is the number of expired records
+#. **Clock Read**: :math:`O(1)` - One ``MonotonicTimer.get_time_ms()`` read for the whole cleanup
+#. **Batch Record Removal**: :math:`O(e)` where e is the number of expired records, popped from the
+   head of the arrival-ordered index
 #. **Cancellation Message Generation**: :math:`O(e)` - Linear with expired count
 #. **Redis Stream Publication**: :math:`O(e)` - Linear network operations
 
-**Overall Complexity**: :math:`O(log(n) + e*log(n))`
+**Overall Complexity**: :math:`O(1 + e)`
 
 **Performance Optimization:**
 
-* **Early Termination**: Sorted list enables early exit when unexpired records are encountered
+* **Early Termination**: The arrival order enables early exit at the first unexpired record
 * **Fixed Scheduling**: The cleanup runs every ``denmCheckLastUpdateInterval`` seconds; each
   cancellation is published with its own XADD
 
@@ -1269,5 +1203,5 @@ but certain bottlenecks may arise. The following analysis identifies
 potential bottlenecks and mitigation strategies:
 
 * **Primary Bottleneck**: Redis stream publication latency (network I/O bound)
-* **Secondary Bottleneck**: Sorted list maintenance for large record sets
+* **Secondary Bottleneck**: Station ordering of very large collision arrays (:math:`O(k*log(k))`)
 * **Mitigation Strategy**: Asynchronous processing and connection pooling
